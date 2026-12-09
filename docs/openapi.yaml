@@ -1,0 +1,564 @@
+openapi: 3.0.3
+info:
+  title: Multi-Tenant User Management API
+  version: 1.0.0
+  description: Tenant-scoped user, role, permission, audit, and platform administration API.
+servers:
+  - url: http://localhost:8080
+tags:
+  - name: Authentication
+  - name: Platform
+  - name: Tenant
+  - name: Users
+  - name: Roles
+  - name: Permissions
+  - name: Audit
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    ResourceID:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    Page:
+      name: page
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    Search:
+      name: search
+      in: query
+      schema:
+        type: string
+  schemas:
+    APIError:
+      type: object
+      required: [success, message, error]
+      properties:
+        success:
+          type: boolean
+          example: false
+        message:
+          type: string
+          example: Resource not found
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              example: NOT_FOUND
+            message:
+              type: string
+    APIResponse:
+      type: object
+      properties:
+        success:
+          type: boolean
+          example: true
+        message:
+          type: string
+        data:
+          type: object
+          additionalProperties: true
+    LoginRequest:
+      type: object
+      required: [email, password, tenant_code]
+      properties:
+        email: { type: string, format: email, maxLength: 255 }
+        password: { type: string, format: password, maxLength: 72 }
+        tenant_code: { type: string, maxLength: 50 }
+    LoginResponse:
+      allOf:
+        - $ref: '#/components/schemas/APIResponse'
+    TokenRequest:
+      type: object
+      required: [refresh_token]
+      properties:
+        refresh_token: { type: string }
+    TenantRequest:
+      type: object
+      required: [name, code]
+      properties:
+        name: { type: string, minLength: 2, maxLength: 150 }
+        code: { type: string, minLength: 2, maxLength: 50 }
+    UserRequest:
+      type: object
+      required: [email, password, first_name, last_name]
+      properties:
+        email: { type: string, format: email, maxLength: 255 }
+        password: { type: string, format: password, minLength: 12, maxLength: 72 }
+        first_name: { type: string, maxLength: 100 }
+        last_name: { type: string, maxLength: 100 }
+    UserUpdateRequest:
+      type: object
+      required: [first_name, last_name]
+      properties:
+        first_name: { type: string, maxLength: 100 }
+        last_name: { type: string, maxLength: 100 }
+    RoleRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, minLength: 2, maxLength: 100 }
+        description: { type: string, maxLength: 500 }
+    UUIDList:
+      type: object
+      required: [role_ids]
+      properties:
+        role_ids:
+          type: array
+          minItems: 1
+          items: { type: string, format: uuid }
+    PermissionUUIDList:
+      type: object
+      required: [permission_ids]
+      properties:
+        permission_ids:
+          type: array
+          minItems: 1
+          items: { type: string, format: uuid }
+    MembershipStatus:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [active, suspended] }
+    AssociateUser:
+      type: object
+      required: [email]
+      properties:
+        email: { type: string, format: email }
+  responses:
+    BadRequest:
+      description: Invalid request or validation error
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/APIError' }
+    Unauthorized:
+      description: Missing or invalid authentication
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/APIError' }
+    Forbidden:
+      description: Insufficient permissions, inactive membership, or non-platform administrator
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/APIError' }
+    NotFound:
+      description: Resource not found in the authenticated tenant
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/APIError' }
+    Conflict:
+      description: Duplicate resource
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/APIError' }
+    TooManyRequests:
+      description: Rate limit exceeded
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/APIError' }
+    InternalError:
+      description: Internal service failure
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/APIError' }
+security:
+  - bearerAuth: []
+paths:
+  /health:
+    get:
+      tags: [Authentication]
+      security: []
+      responses:
+        '200': { description: API and dependencies healthy }
+        '503': { description: A required dependency is unhealthy }
+  /api/v1/auth/login:
+    post:
+      tags: [Authentication]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginRequest' }
+      responses:
+        '200': { description: Login successful, returns access and refresh tokens }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/auth/refresh:
+    post:
+      tags: [Authentication]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TokenRequest' }
+      responses:
+        '200': { description: Refresh token rotated }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/auth/logout:
+    post:
+      tags: [Authentication]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TokenRequest' }
+      responses:
+        '200': { description: Refresh token revoked }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/auth/me:
+    get:
+      tags: [Authentication]
+      responses:
+        '200': { description: Authenticated user and JWT tenant }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/platform/bootstrap:
+    post:
+      tags: [Platform]
+      security: []
+      description: One-time development-only bootstrap guarded by PLATFORM_ADMIN_BOOTSTRAP_SECRET.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password, first_name, last_name, bootstrap_secret]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string, minLength: 12, maxLength: 72 }
+                first_name: { type: string, maxLength: 100 }
+                last_name: { type: string, maxLength: 100 }
+                bootstrap_secret: { type: string }
+      responses:
+        '201': { description: Platform administrator created }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+  /api/v1/platform/login:
+    post:
+      tags: [Platform]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string, format: password }
+      responses:
+        '200': { description: Platform-scoped access token }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+  /api/v1/platform/tenants:
+    get:
+      tags: [Platform]
+      parameters:
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Search' }
+      responses:
+        '200': { description: Paginated tenant list }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Platform]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TenantRequest' }
+      responses:
+        '201': { description: Tenant created }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/platform/tenants/{id}:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceID' }
+    get:
+      tags: [Platform]
+      responses:
+        '200': { description: Tenant details }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Platform]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TenantRequest' }
+      responses:
+        '200': { description: Tenant updated }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/platform/tenants/{id}/activate:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceID' }
+    patch:
+      tags: [Platform]
+      responses:
+        '200': { description: Tenant activated }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/platform/tenants/{id}/suspend:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceID' }
+    patch:
+      tags: [Platform]
+      responses:
+        '200': { description: Tenant suspended }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/tenant:
+    get:
+      tags: [Tenant]
+      responses:
+        '200': { description: Current JWT tenant details }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    put:
+      tags: [Tenant]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TenantRequest' }
+      responses:
+        '200': { description: Current tenant updated }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/users:
+    get:
+      tags: [Users]
+      parameters:
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Search' }
+      responses:
+        '200': { description: Paginated tenant membership users }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Users]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UserRequest' }
+      responses:
+        '201': { description: User membership created; password hash is never returned }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/users/associate:
+    post:
+      tags: [Users]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AssociateUser' }
+      responses:
+        '200': { description: Existing global identity associated with current tenant }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/users/{id}:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceID' }
+    get:
+      tags: [Users]
+      responses:
+        '200': { description: Tenant-scoped user profile }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Users]
+      description: Updates tenant-local profile names only; global email/password cannot be overwritten by tenant administrators.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UserUpdateRequest' }
+      responses:
+        '200': { description: Tenant-local profile updated }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Users]
+      responses:
+        '200': { description: Soft-delete membership in current tenant only }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/users/{id}/membership:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceID' }
+    patch:
+      tags: [Users]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MembershipStatus' }
+      responses:
+        '200': { description: Membership status changed }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/users/{id}/roles:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceID' }
+    get:
+      tags: [Roles]
+      responses:
+        '200': { description: Roles assigned to user in current tenant }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Roles]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UUIDList' }
+      responses:
+        '200': { description: Roles assigned }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Roles]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UUIDList' }
+      responses:
+        '200': { description: Roles removed }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/users/{id}/permissions:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceID' }
+    get:
+      tags: [Permissions]
+      responses:
+        '200': { description: Effective tenant permissions for user }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/roles:
+    get:
+      tags: [Roles]
+      parameters:
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200': { description: Paginated current-tenant roles }
+    post:
+      tags: [Roles]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RoleRequest' }
+      responses:
+        '201': { description: Role created }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/roles/{id}:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceID' }
+    get:
+      tags: [Roles]
+      responses:
+        '200': { description: Role details }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Roles]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RoleRequest' }
+      responses:
+        '200': { description: Role updated }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Roles]
+      responses:
+        '200': { description: Role soft-deleted }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/roles/{id}/permissions:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceID' }
+    get:
+      tags: [Permissions]
+      responses:
+        '200': { description: Permissions assigned to role }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Permissions]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PermissionUUIDList' }
+      responses:
+        '200': { description: Permissions assigned; actor cannot grant permissions not already held }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Permissions]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PermissionUUIDList' }
+      responses:
+        '200': { description: Permissions removed }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/permissions:
+    get:
+      tags: [Permissions]
+      responses:
+        '200': { description: Available global permission definitions }
+  /api/v1/permissions/me:
+    get:
+      tags: [Permissions]
+      responses:
+        '200': { description: Effective permissions for current user and tenant }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/audit:
+    get:
+      tags: [Audit]
+      parameters:
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Limit' }
+        - name: action
+          in: query
+          schema: { type: string }
+        - name: from
+          in: query
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          schema: { type: string, format: date }
+      responses:
+        '200': { description: Paginated tenant-scoped audit events }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }

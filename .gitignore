@@ -1,0 +1,10 @@
+
+.env
+.env.local
+.DS_Store
+bin/
+tmp/
+*.log
+coverage.out
+.idea/
+.env
