@@ -16,6 +16,7 @@ type fakeAuthRepository struct {
 	user         *LoginUser
 	savedHash    string
 	activeHash   string
+	usedHashes   map[string]bool
 	userResponse UserResponse
 }
 
@@ -28,13 +29,18 @@ func (f *fakeAuthRepository) FindLoginUser(context.Context, string, string) (*Lo
 
 func (f *fakeAuthRepository) SaveLogin(_ context.Context, _, _, hash string, _ time.Time) error {
 	f.savedHash, f.activeHash = hash, hash
+	f.usedHashes = make(map[string]bool)
 	return nil
 }
 
 func (f *fakeAuthRepository) RotateRefreshToken(_ context.Context, _, _, oldHash, newHash string, _ time.Time) (*UserResponse, error) {
 	if oldHash == "" || oldHash != f.activeHash {
+		if f.usedHashes[oldHash] {
+			f.activeHash = ""
+		}
 		return nil, ErrInvalidSession
 	}
+	f.usedHashes[oldHash] = true
 	f.activeHash = newHash
 	return &f.userResponse, nil
 }
@@ -91,10 +97,18 @@ func TestServiceLoginAndTokenLifecycle(t *testing.T) {
 	if _, err := service.Refresh(context.Background(), RefreshRequest{RefreshToken: login.RefreshToken}); !errors.Is(err, ErrInvalidSession) {
 		t.Fatalf("reused refresh token should be rejected, got %v", err)
 	}
-	if err := service.Logout(context.Background(), RefreshRequest{RefreshToken: refreshed.RefreshToken}); err != nil {
+	if err := service.Logout(context.Background(), RefreshRequest{RefreshToken: refreshed.RefreshToken}); !errors.Is(err, ErrInvalidSession) {
+		t.Fatalf("refresh reuse should revoke the active token family, got %v", err)
+	}
+
+	login, err = service.Login(context.Background(), LoginRequest{Email: user.Email, Password: password, TenantCode: "acme"})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.Refresh(context.Background(), RefreshRequest{RefreshToken: refreshed.RefreshToken}); !errors.Is(err, ErrInvalidSession) {
+	if err := service.Logout(context.Background(), RefreshRequest{RefreshToken: login.RefreshToken}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Refresh(context.Background(), RefreshRequest{RefreshToken: login.RefreshToken}); !errors.Is(err, ErrInvalidSession) {
 		t.Fatalf("logged-out token should be rejected, got %v", err)
 	}
 }

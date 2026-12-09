@@ -30,11 +30,27 @@ services:
       timeout: 5s
       retries: 5
 
-  migrate:
-    image: migrate/migrate:v4.18.3
+  database-roles:
+    image: postgres:16-alpine
+    restart: "no"
     depends_on:
       postgres:
         condition: service_healthy
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-tenant_management}
+      POSTGRES_APP_USER: ${POSTGRES_APP_USER:-tenant_app}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?Set a unique POSTGRES_APP_PASSWORD in .env or the shell}
+    volumes:
+      - ./docker/setup-app-role.sh:/scripts/setup-app-role.sh:ro
+    entrypoint: ["/bin/sh", "/scripts/setup-app-role.sh"]
+
+  migrate:
+    image: migrate/migrate:v4.18.3
+    depends_on:
+      database-roles:
+        condition: service_completed_successfully
     volumes:
       - ./migrations:/migrations:ro
     command: ["-path", "/migrations", "-database", "postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-tenant_management}?sslmode=disable", "up"]
@@ -43,7 +59,7 @@ services:
     build: .
     restart: unless-stopped
     environment:
-      DATABASE_URL: ${COMPOSE_DATABASE_URL:-postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-tenant_management}?sslmode=disable}
+      DATABASE_URL: ${COMPOSE_DATABASE_URL:-postgresql://${POSTGRES_APP_USER:-tenant_app}:${POSTGRES_APP_PASSWORD:?Set a unique POSTGRES_APP_PASSWORD in .env or the shell}@postgres:5432/${POSTGRES_DB:-tenant_management}?sslmode=disable}
       REDIS_ADDR: redis:6379
       APP_PORT: 8080
       APP_ENV: ${APP_ENV:-development}

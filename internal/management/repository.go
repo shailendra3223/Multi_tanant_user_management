@@ -22,6 +22,111 @@ type Repository struct{ db *pgxpool.Pool }
 
 func NewRepository(db *pgxpool.Pool) *Repository { return &Repository{db: db} }
 
+func (r *Repository) CreateTenantWithAdmin(ctx context.Context, actorID string, req TenantOnboardingRequest, passwordHash string) (map[string]any, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var tenantID string
+	err = tx.QueryRow(ctx, `
+		INSERT INTO tenants(name, code)
+		VALUES($1, $2)
+		RETURNING id
+	`, req.Name, strings.ToUpper(strings.TrimSpace(req.Code))).Scan(&tenantID)
+	if isUnique(err) {
+		return nil, ErrConflict
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var adminID string
+	err = tx.QueryRow(ctx, `
+		INSERT INTO users(email, password_hash, first_name, last_name)
+		VALUES($1, $2, $3, $4)
+		ON CONFLICT (LOWER(email)) DO NOTHING
+		RETURNING id
+	`, strings.ToLower(strings.TrimSpace(req.AdminEmail)), passwordHash, req.AdminFirstName, req.AdminLastName).Scan(&adminID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = tx.QueryRow(ctx, `
+			SELECT id FROM users
+			WHERE LOWER(email)=LOWER($1) AND deleted_at IS NULL
+			FOR UPDATE
+		`, strings.TrimSpace(req.AdminEmail)).Scan(&adminID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrConflict
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if _, err = tx.Exec(ctx, `
+		INSERT INTO tenant_users(tenant_id, user_id, status, first_name, last_name)
+		VALUES($1, $2, 'active', $3, $4)
+		ON CONFLICT(tenant_id, user_id) DO UPDATE
+		SET deleted_at=NULL, status='active',
+		    first_name=EXCLUDED.first_name, last_name=EXCLUDED.last_name,
+		    updated_at=NOW()
+	`, tenantID, adminID, req.AdminFirstName, req.AdminLastName); err != nil {
+		return nil, err
+	}
+
+	var roleID string
+	if err = tx.QueryRow(ctx, `
+		INSERT INTO roles(tenant_id, name, description, is_tenant_admin)
+		VALUES($1, 'Admin', 'Tenant administrator', TRUE)
+		RETURNING id
+	`, tenantID).Scan(&roleID); err != nil {
+		return nil, err
+	}
+	if _, err = tx.Exec(ctx, `
+		INSERT INTO user_roles(tenant_id, user_id, role_id)
+		VALUES($1, $2, $3)
+	`, tenantID, adminID, roleID); err != nil {
+		return nil, err
+	}
+	if _, err = tx.Exec(ctx, `
+		INSERT INTO role_permissions(tenant_id, role_id, permission_id)
+		SELECT $1, $2, id FROM permissions
+		ON CONFLICT DO NOTHING
+	`, tenantID, roleID); err != nil {
+		return nil, err
+	}
+
+	metadata, err := json.Marshal(map[string]string{"admin_user_id": adminID})
+	if err != nil {
+		return nil, fmt.Errorf("marshal tenant onboarding audit metadata: %w", err)
+	}
+	if _, err = tx.Exec(ctx, `
+		INSERT INTO audit_logs(tenant_id, actor_id, action, target_type, target_id, metadata)
+		VALUES($1, NULLIF($2, '')::uuid, 'tenant:create', 'tenant', $1, $3::jsonb)
+	`, tenantID, actorID, string(metadata)); err != nil {
+		return nil, err
+	}
+	if _, err = tx.Exec(ctx, `
+		INSERT INTO audit_logs(tenant_id, actor_id, action, target_type, target_id, metadata)
+		VALUES($1, NULLIF($2, '')::uuid, 'membership:create', 'membership', $3, '{}'::jsonb)
+	`, tenantID, actorID, adminID); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return r.GetTenant(ctx, tenantID)
+}
+
+func lockTenantForAdminChange(ctx context.Context, tx pgx.Tx, tenantID string) error {
+	var lockedID string
+	err := tx.QueryRow(ctx, `SELECT id FROM tenants WHERE id=$1 FOR UPDATE`, tenantID).Scan(&lockedID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+
 func (r *Repository) CreateTenant(ctx context.Context, actorID string, req TenantRequest) (map[string]any, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
@@ -296,11 +401,43 @@ func (r *Repository) UpdateUser(ctx context.Context, tenantID, actorID, userID s
 }
 
 func (r *Repository) DeleteUserMembership(ctx context.Context, tenantID, actorID, userID string) error {
+	if actorID == userID {
+		return ErrForbidden
+	}
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err = lockTenantForAdminChange(ctx, tx, tenantID); err != nil {
+		return err
+	}
+	var lastAdmin bool
+	if err = tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM user_roles ur
+			JOIN roles r ON r.tenant_id=ur.tenant_id AND r.id=ur.role_id
+			JOIN tenant_users tu ON tu.tenant_id=ur.tenant_id AND tu.user_id=ur.user_id
+			WHERE ur.tenant_id=$1 AND ur.user_id=$2
+			  AND r.is_tenant_admin AND r.deleted_at IS NULL
+			  AND tu.status='active' AND tu.deleted_at IS NULL
+			  AND (
+				SELECT COUNT(DISTINCT admin_ur.user_id)
+				FROM user_roles admin_ur
+				JOIN roles admin_role ON admin_role.tenant_id=admin_ur.tenant_id AND admin_role.id=admin_ur.role_id
+				JOIN tenant_users admin_tu ON admin_tu.tenant_id=admin_ur.tenant_id AND admin_tu.user_id=admin_ur.user_id
+				WHERE admin_ur.tenant_id=$1 AND admin_role.is_tenant_admin
+				  AND admin_role.deleted_at IS NULL AND admin_tu.status='active'
+				  AND admin_tu.deleted_at IS NULL
+			  ) <= 1
+		)
+	`, tenantID, userID).Scan(&lastAdmin); err != nil {
+		return err
+	}
+	if lastAdmin {
+		return ErrForbidden
+	}
 	res, err := tx.Exec(ctx, `UPDATE tenant_users SET deleted_at=NOW(),status='suspended',updated_at=NOW() WHERE tenant_id=$1 AND user_id=$2 AND deleted_at IS NULL`, tenantID, userID)
 	if err != nil {
 		return err
@@ -318,11 +455,45 @@ func (r *Repository) DeleteUserMembership(ctx context.Context, tenantID, actorID
 }
 
 func (r *Repository) SetMembershipStatus(ctx context.Context, tenantID, actorID, userID, status string) error {
+	if status == "suspended" && actorID == userID {
+		return ErrForbidden
+	}
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if status == "suspended" {
+		if err = lockTenantForAdminChange(ctx, tx, tenantID); err != nil {
+			return err
+		}
+		var lastAdmin bool
+		if err = tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				FROM user_roles ur
+				JOIN roles r ON r.tenant_id=ur.tenant_id AND r.id=ur.role_id
+				JOIN tenant_users tu ON tu.tenant_id=ur.tenant_id AND tu.user_id=ur.user_id
+				WHERE ur.tenant_id=$1 AND ur.user_id=$2
+				  AND r.is_tenant_admin AND r.deleted_at IS NULL
+				  AND tu.status='active' AND tu.deleted_at IS NULL
+				  AND (
+					SELECT COUNT(DISTINCT admin_ur.user_id)
+					FROM user_roles admin_ur
+					JOIN roles admin_role ON admin_role.tenant_id=admin_ur.tenant_id AND admin_role.id=admin_ur.role_id
+					JOIN tenant_users admin_tu ON admin_tu.tenant_id=admin_ur.tenant_id AND admin_tu.user_id=admin_ur.user_id
+					WHERE admin_ur.tenant_id=$1 AND admin_role.is_tenant_admin
+					  AND admin_role.deleted_at IS NULL AND admin_tu.status='active'
+					  AND admin_tu.deleted_at IS NULL
+				  ) <= 1
+			)
+		`, tenantID, userID).Scan(&lastAdmin); err != nil {
+			return err
+		}
+		if lastAdmin {
+			return ErrForbidden
+		}
+	}
 	res, err := tx.Exec(ctx, `UPDATE tenant_users SET status=$1,deleted_at=NULL,updated_at=NOW() WHERE tenant_id=$2 AND user_id=$3 AND deleted_at IS NULL`, status, tenantID, userID)
 	if err != nil {
 		return err
@@ -466,6 +637,19 @@ func (r *Repository) DeleteRole(ctx context.Context, tenantID, actorID, id strin
 		return err
 	}
 	defer tx.Rollback(ctx)
+	var isTenantAdmin bool
+	if err = tx.QueryRow(ctx, `
+		SELECT is_tenant_admin FROM roles
+		WHERE tenant_id=$1 AND id=$2 AND deleted_at IS NULL
+		FOR UPDATE
+	`, tenantID, id).Scan(&isTenantAdmin); errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	if isTenantAdmin {
+		return ErrForbidden
+	}
 	res, err := tx.Exec(ctx, `UPDATE roles SET deleted_at=NOW(),updated_at=NOW() WHERE tenant_id=$1 AND id=$2 AND deleted_at IS NULL`, tenantID, id)
 	if err != nil {
 		return err
@@ -485,6 +669,11 @@ func (r *Repository) AssignRoles(ctx context.Context, tenantID, actorID, userID 
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if len(roleIDs) > 0 {
+		if err = lockTenantForAdminChange(ctx, tx, tenantID); err != nil {
+			return err
+		}
+	}
 	var member bool
 	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM tenant_users WHERE tenant_id=$1 AND user_id=$2 AND deleted_at IS NULL AND status='active')`, tenantID, userID).Scan(&member); err != nil {
 		return err
@@ -541,12 +730,42 @@ func (r *Repository) RemoveRoles(ctx context.Context, tenantID, actorID, userID 
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if len(roleIDs) > 0 {
+		if err = lockTenantForAdminChange(ctx, tx, tenantID); err != nil {
+			return err
+		}
+	}
 	var member bool
 	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM tenant_users WHERE tenant_id=$1 AND user_id=$2 AND deleted_at IS NULL)`, tenantID, userID).Scan(&member); err != nil {
 		return err
 	}
 	if !member {
 		return ErrNotFound
+	}
+	var removesAdminRole bool
+	if err = tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM user_roles ur
+			JOIN roles r ON r.tenant_id=ur.tenant_id AND r.id=ur.role_id
+			WHERE ur.tenant_id=$1 AND ur.user_id=$2
+			  AND r.is_tenant_admin AND r.deleted_at IS NULL
+			  AND r.id::text = ANY($3::text[])
+			  AND (
+				SELECT COUNT(DISTINCT admin_ur.user_id)
+				FROM user_roles admin_ur
+				JOIN roles admin_role ON admin_role.tenant_id=admin_ur.tenant_id AND admin_role.id=admin_ur.role_id
+				JOIN tenant_users admin_tu ON admin_tu.tenant_id=admin_ur.tenant_id AND admin_tu.user_id=admin_ur.user_id
+				WHERE admin_ur.tenant_id=$1 AND admin_role.is_tenant_admin
+				  AND admin_role.deleted_at IS NULL AND admin_tu.status='active'
+				  AND admin_tu.deleted_at IS NULL
+			  ) <= 1
+		)
+	`, tenantID, userID, roleIDs).Scan(&removesAdminRole); err != nil {
+		return err
+	}
+	if removesAdminRole {
+		return ErrForbidden
 	}
 	for _, roleID := range roleIDs {
 		var roleExists bool
@@ -700,12 +919,18 @@ func (r *Repository) RemovePermissions(ctx context.Context, tenantID, actorID, r
 		return err
 	}
 	defer tx.Rollback(ctx)
-	var roleExists bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM roles WHERE tenant_id=$1 AND id=$2 AND deleted_at IS NULL)`, tenantID, roleID).Scan(&roleExists); err != nil {
+	var roleExists, isTenantAdmin bool
+	if err = tx.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM roles WHERE tenant_id=$1 AND id=$2 AND deleted_at IS NULL),
+		       COALESCE((SELECT is_tenant_admin FROM roles WHERE tenant_id=$1 AND id=$2 AND deleted_at IS NULL), FALSE)
+	`, tenantID, roleID).Scan(&roleExists, &isTenantAdmin); err != nil {
 		return err
 	}
 	if !roleExists {
 		return ErrNotFound
+	}
+	if isTenantAdmin {
+		return ErrForbidden
 	}
 	for _, permissionID := range permissionIDs {
 		res, err := tx.Exec(ctx, `DELETE FROM role_permissions WHERE tenant_id=$1 AND role_id=$2 AND permission_id=$3`, tenantID, roleID, permissionID)

@@ -86,18 +86,18 @@ func mapError(c *gin.Context, err error) {
 	case errors.Is(err, ErrConflict):
 		response.Error(c, http.StatusConflict, "CONFLICT", "Resource already exists")
 	case errors.Is(err, ErrForbidden):
-		response.Error(c, http.StatusForbidden, "FORBIDDEN", "Operation would grant permissions the actor does not possess")
+		response.Error(c, http.StatusForbidden, "FORBIDDEN", "Operation is not permitted by tenant permissions or administrator safeguards")
 	default:
 		response.Error(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Unable to complete operation")
 	}
 }
 
 func (h *Handler) CreateTenant(c *gin.Context) {
-	var req TenantRequest
+	var req TenantOnboardingRequest
 	if !bind(c, &req) {
 		return
 	}
-	item, err := h.repo.CreateTenant(c.Request.Context(), actor(c), req)
+	item, err := h.service.CreateTenant(c.Request.Context(), actor(c), req)
 	if err != nil {
 		mapError(c, err)
 		return

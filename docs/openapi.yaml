@@ -99,6 +99,16 @@ components:
       properties:
         name: { type: string, minLength: 2, maxLength: 150 }
         code: { type: string, minLength: 2, maxLength: 50 }
+    TenantOnboardingRequest:
+      type: object
+      required: [name, code, admin_email, admin_password, admin_first_name, admin_last_name]
+      properties:
+        name: { type: string, minLength: 2, maxLength: 150 }
+        code: { type: string, minLength: 2, maxLength: 50 }
+        admin_email: { type: string, format: email, maxLength: 255 }
+        admin_password: { type: string, format: password, minLength: 12, maxLength: 72 }
+        admin_first_name: { type: string, minLength: 1, maxLength: 100 }
+        admin_last_name: { type: string, minLength: 1, maxLength: 100 }
     UserRequest:
       type: object
       required: [email, password, first_name, last_name]
@@ -298,11 +308,12 @@ paths:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/TenantRequest' }
+            schema: { $ref: '#/components/schemas/TenantOnboardingRequest' }
       responses:
-        '201': { description: Tenant created }
+        '201': { description: Tenant created with an active first administrator, protected Admin role, and tenant permissions }
         '400': { $ref: '#/components/responses/BadRequest' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/platform/tenants/{id}:
     parameters:
       - { $ref: '#/components/parameters/ResourceID' }

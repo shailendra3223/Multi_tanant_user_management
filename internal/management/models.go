@@ -24,6 +24,15 @@ type TenantRequest struct {
 	Code string `json:"code" binding:"required,min=2,max=50"`
 }
 
+type TenantOnboardingRequest struct {
+	Name           string `json:"name" binding:"required,min=2,max=150"`
+	Code           string `json:"code" binding:"required,min=2,max=50"`
+	AdminEmail     string `json:"admin_email" binding:"required,email,max=255"`
+	AdminPassword  string `json:"admin_password" binding:"required,min=12,max=72"`
+	AdminFirstName string `json:"admin_first_name" binding:"required,min=1,max=100"`
+	AdminLastName  string `json:"admin_last_name" binding:"required,min=1,max=100"`
+}
+
 type Tenant struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`

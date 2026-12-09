@@ -28,11 +28,13 @@ func (r *Repository) RotateRefreshToken(
 	defer tx.Rollback(ctx)
 
 	var sessionID string
+	var familyID string
 	var user UserResponse
 
 	err = tx.QueryRow(ctx, `
 		SELECT
 			rt.id,
+			rt.family_id::text,
 			u.id,
 			t.id,
 			t.code,
@@ -57,6 +59,7 @@ func (r *Repository) RotateRefreshToken(
 		FOR UPDATE OF rt
 	`, oldHash, tenantID, userID).Scan(
 		&sessionID,
+		&familyID,
 		&user.ID,
 		&user.TenantID,
 		&user.TenantCode,
@@ -66,6 +69,36 @@ func (r *Repository) RotateRefreshToken(
 	)
 
 	if errors.Is(err, pgx.ErrNoRows) {
+		var revokedFamilyID string
+		reuseErr := tx.QueryRow(ctx, `
+			SELECT family_id::text
+			FROM refresh_tokens
+			WHERE token_hash=$1 AND tenant_id=$2 AND user_id=$3
+			  AND revoked_at IS NOT NULL
+			FOR UPDATE
+		`, oldHash, tenantID, userID).Scan(&revokedFamilyID)
+		if reuseErr == nil {
+			if _, err = tx.Exec(ctx, `
+				UPDATE refresh_tokens
+				SET revoked_at=COALESCE(revoked_at, NOW())
+				WHERE family_id=$1
+			`, revokedFamilyID); err != nil {
+				return nil, err
+			}
+			if _, err = tx.Exec(ctx, `
+				INSERT INTO audit_logs(tenant_id, actor_id, action, target_type, target_id, metadata)
+				VALUES($1, $2, 'auth:refresh_reuse', 'user', $2, '{}'::jsonb)
+			`, tenantID, userID); err != nil {
+				return nil, err
+			}
+			if err = tx.Commit(ctx); err != nil {
+				return nil, err
+			}
+			return nil, ErrInvalidSession
+		}
+		if !errors.Is(reuseErr, pgx.ErrNoRows) {
+			return nil, reuseErr
+		}
 		return nil, ErrInvalidSession
 	}
 
@@ -89,11 +122,12 @@ func (r *Repository) RotateRefreshToken(
 		INSERT INTO refresh_tokens (
 			tenant_id,
 			user_id,
+			family_id,
 			token_hash,
 			expires_at
 		)
-		VALUES ($1, $2, $3, $4)
-	`, tenantID, userID, newHash, expiresAt)
+		VALUES ($1, $2, $3, $4, $5)
+	`, tenantID, userID, familyID, newHash, expiresAt)
 
 	if err != nil {
 		return nil, err
@@ -106,9 +140,10 @@ func (r *Repository) RotateRefreshToken(
 			actor_id,
 			action,
 			target_type,
-			target_id
+			target_id,
+			metadata
 		)
-		VALUES ($1, $2, 'auth:refresh', 'user', $2)
+		VALUES ($1, $2, 'auth:refresh', 'user', $2, '{}'::jsonb)
 	`, tenantID, userID)
 
 	if err != nil {
@@ -135,21 +170,22 @@ func (r *Repository) RevokeRefreshToken(
 	}
 	defer tx.Rollback(ctx)
 
-	result, err := tx.Exec(ctx, `
-		UPDATE refresh_tokens
-		SET revoked_at = NOW()
-		WHERE token_hash = $1
-			AND tenant_id = $2
-			AND user_id = $3
-			AND revoked_at IS NULL
-	`, tokenHash, tenantID, userID)
-
-	if err != nil {
+	var familyID string
+	if err = tx.QueryRow(ctx, `
+		SELECT family_id::text FROM refresh_tokens
+		WHERE token_hash=$1 AND tenant_id=$2 AND user_id=$3
+		  AND revoked_at IS NULL
+		FOR UPDATE
+	`, tokenHash, tenantID, userID).Scan(&familyID); errors.Is(err, pgx.ErrNoRows) {
+		return ErrInvalidSession
+	} else if err != nil {
 		return err
 	}
-
-	if result.RowsAffected() == 0 {
-		return ErrInvalidSession
+	if _, err = tx.Exec(ctx, `
+		UPDATE refresh_tokens SET revoked_at=NOW()
+		WHERE family_id=$1 AND revoked_at IS NULL
+	`, familyID); err != nil {
+		return err
 	}
 
 	// Record logout audit log.
@@ -159,9 +195,10 @@ func (r *Repository) RevokeRefreshToken(
 			actor_id,
 			action,
 			target_type,
-			target_id
+			target_id,
+			metadata
 		)
-		VALUES ($1, $2, 'auth:logout', 'user', $2)
+		VALUES ($1, $2, 'auth:logout', 'user', $2, '{}'::jsonb)
 	`, tenantID, userID)
 
 	if err != nil {

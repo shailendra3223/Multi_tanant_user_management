@@ -2,6 +2,7 @@ package management
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -78,6 +79,7 @@ func integrationDB(t *testing.T) (*pgxpool.Pool, *pgxpool.Pool) {
 		"000002_seed_permissions.up.sql",
 		"000003_rbac_indexes.up.sql",
 		"000004_tenant_user_profile.up.sql",
+		"000005_tenant_admin_and_refresh_families.up.sql",
 	} {
 		sql, err := os.ReadFile(filepath.Join(migrationDir, name))
 		if err != nil {
@@ -106,6 +108,124 @@ func TestIntegration_ManagementIsolationAuthorizationAndAuthLifecycle(t *testing
 	}
 	var tenantA, tenantB, sharedUserID, readPermissionID string
 
+	t.Run("tenant onboarding provisions the first administrator atomically", func(t *testing.T) {
+		var platformAdminID string
+		if err := db.QueryRow(ctx, `
+			INSERT INTO users(email,password_hash,first_name,last_name,is_platform_admin)
+			VALUES('onboarding-platform@example.test',$1,'Platform','Admin',TRUE)
+			RETURNING id
+		`, string(passwordHash)).Scan(&platformAdminID); err != nil {
+			t.Fatal(err)
+		}
+		manager := token.NewManager("integration-test-secret-must-be-longer-than-32-bytes", time.Minute, time.Hour)
+		platformToken, err := manager.GeneratePlatformAccessToken(platformAdminID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		router := gin.New()
+		router.POST("/platform/tenants", middleware.AuthenticatePlatform(manager, db), NewHandler(repo).CreateTenant)
+		request := httptest.NewRequest(http.MethodPost, "/platform/tenants", strings.NewReader(`{
+			"name":"Onboarded Tenant","code":"ONBOARDED",
+			"admin_email":"first-admin@example.test","admin_password":"test-password-is-long-enough",
+			"admin_first_name":"First","admin_last_name":"Admin"
+		}`))
+		request.Header.Set("Authorization", "Bearer "+platformToken)
+		request.Header.Set("Content-Type", "application/json")
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusCreated {
+			t.Fatalf("tenant onboarding endpoint returned %d: %s", recorder.Code, recorder.Body.String())
+		}
+		var created struct {
+			Data struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		if err := json.NewDecoder(recorder.Body).Decode(&created); err != nil {
+			t.Fatal(err)
+		}
+		onboardedTenantID := created.Data.ID
+		if onboardedTenantID == "" {
+			t.Fatal("tenant onboarding endpoint did not return tenant ID")
+		}
+		service := NewService(repo)
+		reusedTenant, err := service.CreateTenant(ctx, actorID, TenantOnboardingRequest{
+			Name: "Second Onboarded Tenant", Code: "ONBOARDED-SECOND",
+			AdminEmail: "first-admin@example.test", AdminPassword: "different-valid-password",
+			AdminFirstName: "Reused", AdminLastName: "Admin",
+		})
+		if err != nil {
+			t.Fatalf("onboard tenant with a shared identity: %v", err)
+		}
+		reusedAdmin, err := auth.NewService(auth.NewRepository(db), manager, time.Minute, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reusedAdmin.Login(ctx, auth.LoginRequest{
+			Email: "first-admin@example.test", Password: password, TenantCode: "ONBOARDED-SECOND",
+		}); err != nil {
+			t.Fatalf("onboarding changed existing shared identity credentials: %v", err)
+		}
+		if reusedTenant["id"] == onboardedTenantID {
+			t.Fatal("onboarding returned the same tenant for distinct tenant codes")
+		}
+		var adminID, adminRoleID string
+		if err := db.QueryRow(ctx, `SELECT id FROM users WHERE email='first-admin@example.test'`).Scan(&adminID); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.QueryRow(ctx, `
+			SELECT r.id
+			FROM roles r
+			JOIN user_roles ur ON ur.tenant_id=r.tenant_id AND ur.role_id=r.id
+			WHERE r.tenant_id=$1 AND ur.user_id=$2 AND r.is_tenant_admin
+		`, onboardedTenantID, adminID).Scan(&adminRoleID); err != nil {
+			t.Fatalf("first administrator role missing: %v", err)
+		}
+		if roles, err := repo.GetUserRoles(ctx, onboardedTenantID, adminID); err != nil || len(roles) != 1 {
+			t.Fatalf("first administrator membership/role missing: roles=%v err=%v", roles, err)
+		}
+		if permissions, err := repo.EffectivePermissions(ctx, onboardedTenantID, adminID); err != nil || len(permissions) == 0 {
+			t.Fatalf("first administrator permissions missing: permissions=%v err=%v", permissions, err)
+		}
+		authService, err := auth.NewService(auth.NewRepository(db), manager, time.Minute, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		adminLogin, err := authService.Login(ctx, auth.LoginRequest{
+			Email: "first-admin@example.test", Password: password, TenantCode: "ONBOARDED",
+		})
+		if err != nil || adminLogin.User.ID != adminID {
+			t.Fatalf("first administrator cannot log in: login=%+v err=%v", adminLogin, err)
+		}
+
+		if err := repo.DeleteUserMembership(ctx, onboardedTenantID, actorID, adminID); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("deleting the last administrator membership should be forbidden, got %v", err)
+		}
+		if err := repo.DeleteUserMembership(ctx, onboardedTenantID, adminID, adminID); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("self-deletion should be forbidden, got %v", err)
+		}
+		if err := repo.SetMembershipStatus(ctx, onboardedTenantID, actorID, adminID, "suspended"); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("suspending the last administrator should be forbidden, got %v", err)
+		}
+		if err := repo.SetMembershipStatus(ctx, onboardedTenantID, adminID, adminID, "suspended"); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("self-suspension should be forbidden, got %v", err)
+		}
+		if err := repo.RemoveRoles(ctx, onboardedTenantID, actorID, adminID, []string{adminRoleID}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("removing the last administrator role should be forbidden, got %v", err)
+		}
+		if err := repo.DeleteRole(ctx, onboardedTenantID, actorID, adminRoleID); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("deleting the tenant administrator role should be forbidden, got %v", err)
+		}
+		adminPermissions, err := repo.GetRolePermissions(ctx, onboardedTenantID, adminRoleID)
+		if err != nil || len(adminPermissions) == 0 {
+			t.Fatalf("tenant administrator permissions missing: permissions=%v err=%v", adminPermissions, err)
+		}
+		adminPermissionID := adminPermissions[0]["id"].(string)
+		if err := repo.RemovePermissions(ctx, onboardedTenantID, actorID, adminRoleID, []string{adminPermissionID}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("removing permissions from protected administrator role should be forbidden, got %v", err)
+		}
+	})
+
 	t.Run("tenant CRUD and uniqueness", func(t *testing.T) {
 		tenantItemA, err := repo.CreateTenant(ctx, actorID, TenantRequest{Name: "Tenant A", Code: "TENANT-A"})
 		if err != nil {
@@ -123,7 +243,7 @@ func TestIntegration_ManagementIsolationAuthorizationAndAuthLifecycle(t *testing
 		if _, err := repo.CreateTenant(ctx, actorID, TenantRequest{Name: "Duplicate", Code: "tenant-a"}); !errors.Is(err, ErrConflict) {
 			t.Fatalf("expected duplicate tenant code conflict, got %v", err)
 		}
-		items, total, err := repo.ListTenants(ctx, 1, 100, "TENANT")
+		items, total, err := repo.ListTenants(ctx, 1, 100, "TENANT-")
 		if err != nil || total != 2 || len(items) != 2 {
 			t.Fatalf("tenant listing: items=%d total=%d err=%v", len(items), total, err)
 		}
@@ -518,13 +638,20 @@ func TestIntegration_ManagementIsolationAuthorizationAndAuthLifecycle(t *testing
 		if _, err := service.Refresh(ctx, auth.RefreshRequest{RefreshToken: login.RefreshToken}); !errors.Is(err, auth.ErrInvalidSession) {
 			t.Fatalf("old refresh token should be rejected, got %v", err)
 		}
+		if err := service.Logout(ctx, auth.RefreshRequest{RefreshToken: refreshed.RefreshToken}); !errors.Is(err, auth.ErrInvalidSession) {
+			t.Fatalf("reusing an old refresh token should revoke its family, got logout error %v", err)
+		}
 		if err := service.Logout(ctx, auth.RefreshRequest{RefreshToken: sharedRefresh.RefreshToken}); err != nil {
 			t.Fatal(err)
 		}
-		if err := service.Logout(ctx, auth.RefreshRequest{RefreshToken: refreshed.RefreshToken}); err != nil {
+		freshLogin, err := service.Login(ctx, auth.LoginRequest{Email: "actor@example.test", Password: password, TenantCode: "TENANT-A-UPDATED"})
+		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := service.Refresh(ctx, auth.RefreshRequest{RefreshToken: refreshed.RefreshToken}); !errors.Is(err, auth.ErrInvalidSession) {
+		if err := service.Logout(ctx, auth.RefreshRequest{RefreshToken: freshLogin.RefreshToken}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := service.Refresh(ctx, auth.RefreshRequest{RefreshToken: freshLogin.RefreshToken}); !errors.Is(err, auth.ErrInvalidSession) {
 			t.Fatalf("logged-out refresh token should be rejected, got %v", err)
 		}
 	})

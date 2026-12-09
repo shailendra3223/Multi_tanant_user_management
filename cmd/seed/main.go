@@ -116,10 +116,14 @@ func run() error {
 		_, err = tx.Exec(ctx, `
 			INSERT INTO tenant_users (
 				tenant_id,
-				user_id
+				user_id,
+				first_name,
+				last_name
 			)
-			VALUES ($1, $2)
-			ON CONFLICT DO NOTHING
+			VALUES ($1, $2, 'Demo', 'Admin')
+			ON CONFLICT(tenant_id, user_id) DO UPDATE
+			SET deleted_at=NULL, status='active',
+				first_name=EXCLUDED.first_name, last_name=EXCLUDED.last_name
 		`, tenantID, userID)
 
 		if err != nil {
@@ -132,12 +136,14 @@ func run() error {
 			INSERT INTO roles (
 				tenant_id,
 				name,
-				description
+				description,
+				is_tenant_admin
 			)
-			VALUES ($1, 'Admin', 'Tenant administrator')
+			VALUES ($1, 'Admin', 'Tenant administrator', TRUE)
 			ON CONFLICT (tenant_id, LOWER(name))
 			WHERE deleted_at IS NULL
-			DO UPDATE SET description = EXCLUDED.description
+			DO UPDATE SET description = EXCLUDED.description,
+				is_tenant_admin = TRUE
 			RETURNING id
 		`, tenantID).Scan(&roleID)
 

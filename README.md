@@ -12,7 +12,7 @@ A Go REST API for multiple organizations sharing one PostgreSQL database and sch
 
 ## Architecture
 
-Handlers validate HTTP input and map service errors to the common response envelope. Services contain password/authentication operations. Repositories own parameterized SQL and transaction boundaries. JWT middleware verifies identity and membership; RBAC middleware derives the tenant solely from verified claims and checks PostgreSQL permissions before allowing a request.
+Handlers validate HTTP input and map errors to the common response envelope. Authentication workflows use a service layer; management handlers currently call the management repository directly, except that its small service hashes user passwords and coordinates tenant onboarding. Repositories own parameterized SQL and transaction boundaries. JWT middleware verifies identity and membership; RBAC middleware derives the tenant solely from verified claims and checks PostgreSQL permissions before allowing a request.
 
 ```text
 cmd/api -> internal/{auth,management,middleware}
@@ -37,7 +37,7 @@ Important settings: `APP_PORT`, `APP_ENV`, `DATABASE_URL`, `DB_MAX_CONNECTIONS`,
 
 ## Run with Docker Compose
 
-Docker Compose starts PostgreSQL, Redis, applies pending numbered migrations, and then starts the API. Its named database volume is persistent; do not use `down -v` if you need that data.
+Docker Compose starts PostgreSQL and Redis, creates or updates a least-privilege application role, applies pending numbered migrations using the database administrator, then starts the API using the restricted application role. Its named database volume is persistent; do not use `down -v` if you need that data.
 
 ```bash
 docker compose config
@@ -45,7 +45,7 @@ docker compose up -d --build
 curl http://localhost:8080/health
 ```
 
-The local Compose PostgreSQL defaults are for development only. Configure a strong `POSTGRES_PASSWORD` in `.env`. Compose passes that value to its database and migration/API services. `docker compose run --rm migrate` applies pending migrations without dropping tables or volumes.
+The local Compose PostgreSQL defaults are for development only. Configure strong, distinct `POSTGRES_PASSWORD` and `POSTGRES_APP_PASSWORD` values in `.env`; Compose refuses to start the role setup if the app password is missing or matches the database administrator password. If `.env` already exists, add or update just the `POSTGRES_APP_PASSWORD` entry rather than replacing the file. Use URI-safe characters in the app password or percent-encode it in a custom `COMPOSE_DATABASE_URL`. The API role receives DML rights only; migrations run with the database administrator. `docker compose run --rm migrate` applies pending migrations without dropping tables or volumes.
 
 ## Run without Docker
 
@@ -84,12 +84,22 @@ curl -X POST http://localhost:8080/api/v1/platform/login \
 
 Use the development seed for tenant demo accounts, then log in with `admin@alpha.example` / the configured `SEED_PASSWORD` and tenant code `ALPHA` (or `admin@beta.example` / `BETA`).
 
+Platform administrators onboard tenants with the tenant name/code and first tenant administrator credentials in one atomic request. The transaction creates or safely reuses the global identity, active membership, protected Admin role, its permissions, and audit records. A reused global identity keeps its existing password; the submitted admin password is only used when creating a new identity:
+
+```bash
+curl -X POST http://localhost:8080/api/v1/platform/tenants \
+  -H "Authorization: Bearer <PLATFORM_ACCESS_TOKEN>" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"Example Organization","code":"EXAMPLE","admin_email":"admin@example.test","admin_password":"<12-72-byte-password>","admin_first_name":"Tenant","admin_last_name":"Admin"}'
+```
+
 ## Authentication and authorization
 
 - Login verifies the tenant is active, the global user is not deleted, and the tenant membership is active.
 - Access JWTs are short-lived and validate HS256, issuer, audience, type, and expiration.
-- Refresh tokens are stored as SHA-256 hashes and rotated transactionally. Reuse of a previous token and use after logout are rejected.
-- Logout revokes the refresh token. Existing access tokens remain usable until expiration; access-token revocation is not implemented.
+- Refresh tokens are stored as SHA-256 hashes, grouped into session families, and rotated transactionally. Reuse of a previous token rejects the request and revokes every still-active refresh token in that family.
+- Logout revokes the refresh-token family. Existing access tokens remain usable until expiration; access-token revocation is not implemented.
+- A tenant always has a protected Admin role and active administrator membership. Self-deletion/suspension, removal of the final administrator, and deletion of the protected Admin role are rejected.
 - `Authenticate` checks tenant membership on every protected request. Suspended tenants and suspended/deleted memberships receive 403.
 - `RequirePermission(resource, action)` checks effective tenant permissions against PostgreSQL. Redis caches the permission set, but the database remains authoritative on each authorization decision to make revocation immediate.
 - Role assignment cannot grant a role with permissions the actor does not hold; permission assignment cannot grant a permission the actor does not hold.
@@ -150,6 +160,6 @@ docker compose config
 - Login rate limiting is process-local; use a shared limiter for multi-instance production.
 - Tenant-specific profile names are stored on membership rows; email and password remain global and cannot be changed through tenant user updates.
 - Platform bootstrap is development-only and one-time. Protect the bootstrap secret and disable the endpoint in production via `APP_ENV`.
-- Migrations are additive; the new profile migration adds nullable tenant-local name override columns.
+- Migrations are additive. Migration `000004` adds tenant-local profile overrides; `000005` marks protected tenant-admin roles and adds refresh-token families. Applying `000005` revokes currently active refresh tokens once because existing token chains cannot be reconstructed safely.
 - Redis is optional for authorization correctness; permission evaluation falls back to PostgreSQL.
 - No migration is automatically run by the Go binary. Compose has an explicit migration service.
